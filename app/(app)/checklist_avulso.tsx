@@ -4,13 +4,14 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Print from 'expo-print';
 import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
-import { useEffect, useRef, useState } from 'react';
+import { ComponentRef, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import RNPickerSelect from 'react-native-picker-select';
 
 import LogoSolutires from '../../assets/images/smart_pneus.png';
 import { useAuth } from '../../contexts/AuthContext';
 import { api, apiService } from '../../src/services/apiService';
+import { analisarDanoPneuIA, DiagnosticoIAResult } from '../../src/services/iaDiagnosticoService';
 
 export default function ChecklistAvulsoScreen() {
 	const FOTO_URL = 'https://sistemascactus.com.br/apicactus/akipneus/fotos/';
@@ -36,6 +37,8 @@ export default function ChecklistAvulsoScreen() {
 	const { user, signOut } = useAuth();
 
 	const isMounted = useRef(true);
+	const pneuScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+	const checklistAtivoIdRef = useRef<number | null>(null);
 
 	useEffect(() => {
 		isMounted.current = true;
@@ -131,6 +134,11 @@ export default function ChecklistAvulsoScreen() {
 	const [previewData, setPreviewData] = useState({ url: '', nome: '', tipo: '', subtitulo: '' });
 	const [htmlDoc, setHtmlDoc] = useState('');
 	const [isCarregandoPreview, setIsCarregandoPreview] = useState(false);
+
+	// Estados da Etapa 2 (Diagnóstico da IA + Confirmação do Motivo)
+	const [etapaPneu, setEtapaPneu] = useState<'formulario' | 'confirmacao_ia'>('formulario');
+	const [analisandoIA, setAnalisandoIA] = useState(false);
+	const [diagnosticoIA, setDiagnosticoIA] = useState<DiagnosticoIAResult | null>(null);
 
 	const abrirModalPreview = async (url: string, nomeDoArquivo: string, tipoDoc: string, subtituloDoc: string) => {
 		setPreviewData({ url, nome: nomeDoArquivo, tipo: tipoDoc, subtitulo: subtituloDoc });
@@ -498,6 +506,7 @@ export default function ChecklistAvulsoScreen() {
 					pneus_qtd: 0
 				};
 
+				checklistAtivoIdRef.current = res.id;
 				setChecklistAtivo(mockChecklist);
 				setPneusPilha([]);
 				setModalNovoVisible(false);
@@ -612,7 +621,8 @@ export default function ChecklistAvulsoScreen() {
 				text: 'Excluir', style: 'destructive', onPress: async () => {
 					try {
 						await api.post('api_checklist_avulso.php', { acao: 'excluir_pneu', id: id });
-						if (isMounted.current) carregarPneusDoChecklist(checklistAtivo.id);
+						const checklistIdAtual = checklistAtivo?.id || checklistAtivoIdRef.current;
+						if (isMounted.current && checklistIdAtual) carregarPneusDoChecklist(checklistIdAtual);
 					} catch (error) {
 						if (isMounted.current) Alert.alert('Erro', 'Falha ao excluir o pneu.');
 					}
@@ -622,8 +632,9 @@ export default function ChecklistAvulsoScreen() {
 	};
 
 	const abrirChecklist = (check: any) => {
+		checklistAtivoIdRef.current = check?.id ?? null;
 		setChecklistAtivo(check);
-		carregarPneusDoChecklist(check.id);
+		if (check?.id) carregarPneusDoChecklist(check.id);
 	};
 
 	const carregarPneusDoChecklist = async (id: number) => {
@@ -659,6 +670,9 @@ export default function ChecklistAvulsoScreen() {
 		});
 		setFotosPneu([]);
 		setFotoAmpliada(null);
+		setEtapaPneu('formulario');
+		setAnalisandoIA(false);
+		setDiagnosticoIA(null);
 	};
 
 	const abrirModalNovoPneu = () => { resetFormPneu(); setModalPneuVisible(true); };
@@ -686,6 +700,9 @@ export default function ChecklistAvulsoScreen() {
 			setFotosPneu([]);
 		}
 
+		setEtapaPneu('formulario');
+		setDiagnosticoIA(null);
+		setAnalisandoIA(false);
 		setModalPneuVisible(true);
 	};
 
@@ -713,21 +730,62 @@ export default function ChecklistAvulsoScreen() {
 
 		setFotosPneu([]);
 		setFotoAmpliada(null);
+		setEtapaPneu('formulario');
+		setDiagnosticoIA(null);
+		setAnalisandoIA(false);
 		setModalPneuVisible(true);
 	};
 
-	const salvarPneu = async () => {
-		if (!checklistAtivo || !checklistAtivo.id) {
+	const executarAnaliseIA = async () => {
+		setAnalisandoIA(true);
+		setDiagnosticoIA(null);
+
+		const resultado = await analisarDanoPneuIA({
+			fotos: fotosPneu,
+			dadosPneu: {
+				referencia_nome: formPneu.referencia_nome,
+				marca: formPneu.marca,
+				modelo: formPneu.modelo,
+				tipo: formPneu.tipo,
+				grau: formPneu.grau,
+				banda_nome: formPneu.banda_nome,
+				dot: formPneu.dot,
+				mm_original: formPneu.mm_original,
+				milimetros: formPneu.milimetros,
+				observacao: formPneu.observacao
+			}
+		});
+
+		if (!isMounted.current) return;
+
+		setDiagnosticoIA(resultado);
+		setAnalisandoIA(false);
+
+		// Se a IA identificou o motivo e o campo ainda estiver vazio, já preenche automaticamente para o usuário só confirmar
+		if (resultado.status === 'sucesso' && resultado.motivo_sugerido) {
+			setFormPneu(prev => {
+				if (!String(prev.motivo_recusa || '').trim()) {
+					return { ...prev, motivo_recusa: resultado.motivo_sugerido };
+				}
+				return prev;
+			});
+		}
+	};
+
+	const avancarParaConfirmacaoIA = () => {
+		const checklistIdAtual = checklistAtivo?.id || checklistAtivoIdRef.current;
+		if (!checklistIdAtual) {
 			Alert.alert('Erro', 'Nenhuma gestão de sucata ativa selecionada. Volte à lista e abra a gestão novamente.');
 			return;
 		}
+		checklistAtivoIdRef.current = checklistIdAtual;
 
 		const referenciaId = String(formPneu.referencia || '').trim();
 		const sulcoOriginalNum = parseFloat(String(formPneu.mm_original || formPneu.ref_mm_original).replace(',', '.'));
 		const sulcoAtualNum = parseFloat(String(formPneu.milimetros).replace(',', '.'));
 
 		if (!/^\d+$/.test(referenciaId)) {
-			Alert.alert('Atenção', 'Selecione uma referência, marca e modelo válidos antes de salvar.');
+			Alert.alert('Atenção', 'Selecione uma referência, marca e modelo válidos antes de avançar.');
 			return;
 		}
 
@@ -768,8 +826,17 @@ export default function ChecklistAvulsoScreen() {
 			}
 		}
 
+		setEtapaPneu('confirmacao_ia');
+		setTimeout(() => {
+			pneuScrollRef.current?.scrollTo({ y: 0, animated: false });
+		}, 50);
+
+		executarAnaliseIA();
+	};
+
+	const confirmarESalvarPneu = async () => {
 		if (!String(formPneu.motivo_recusa || '').trim()) {
-			Alert.alert('Atenção', 'O campo Dano (Motivo da Recusa) é obrigatório.');
+			Alert.alert('Atenção', 'Confirme ou selecione o campo Dano (Motivo da Recusa) antes de gravar.');
 			return;
 		}
 
@@ -792,6 +859,12 @@ export default function ChecklistAvulsoScreen() {
 	};
 
 	const executarSalvarPneuAvulso = async (atualizarGlobal: 'sim' | 'nao') => {
+		const checklistIdAtual = checklistAtivo?.id || checklistAtivoIdRef.current;
+		if (!checklistIdAtual) {
+			Alert.alert('Atenção', 'A gestão ativa foi perdida na tela (recarregamento). Feche o pneu, abra a gestão novamente e tente gravar.');
+			return;
+		}
+
 		const referenciaId = String(formPneu.referencia || '').trim();
 
 		setIsSaving(true);
@@ -803,8 +876,8 @@ export default function ChecklistAvulsoScreen() {
 		try {
 			const payload = {
 				acao: acaoDoBanco,
-				checklist_id: checklistAtivo.id,
-				user_id: user?.id,
+				checklist_id: checklistIdAtual,
+				user_id: user?.id ?? null,
 				...formPneu,
 				referencia: referenciaId,
 				referencia_id: referenciaId,
@@ -836,16 +909,19 @@ export default function ChecklistAvulsoScreen() {
 
 			if (res && (res.success === true || res.success === 1 || res.success === 'true')) {
 				Alert.alert('Sucesso', `Pneu ${formPneu.id ? 'atualizado' : 'adicionado'} com sucesso!`);
-				await carregarPneusDoChecklist(checklistAtivo.id);
+				await carregarPneusDoChecklist(checklistIdAtual);
+				setEtapaPneu('formulario');
+				setDiagnosticoIA(null);
 				setModalPneuVisible(false);
 			} else {
 				console.log('Resposta inesperada ao salvar pneu:', response.data);
 				Alert.alert('Atenção', res?.message || 'O servidor recusou o salvamento.');
 			}
 		} catch (e: any) {
-			console.log("Erro detalhado ao salvar pneu avulso:", e?.response || e);
+			console.log('Erro detalhado ao salvar pneu avulso:', e?.stack || e?.response || e);
 			if (isMounted.current) {
-				Alert.alert('Erro de Conexão', e?.response?.data?.message || e?.message || 'Falha ao comunicar com o servidor.');
+				const titulo = e instanceof TypeError ? 'Erro Interno' : 'Erro de Conexão';
+				Alert.alert(titulo, e?.response?.data?.message || e?.message || 'Falha ao comunicar com o servidor.');
 			}
 		} finally {
 			if (isMounted.current) setIsSaving(false);
@@ -1381,6 +1457,257 @@ export default function ChecklistAvulsoScreen() {
 		</View>
 	);
 
+	const renderEtapaConfirmacaoIA = () => {
+		const isSucessoIA = diagnosticoIA?.status === 'sucesso';
+		const isOfflineIA = diagnosticoIA?.status === 'offline';
+		const isSemFotosIA = diagnosticoIA?.status === 'sem_fotos';
+		const isAguardandoKeyIA = diagnosticoIA?.status === 'nao_configurada';
+
+		const badgeCor = isSucessoIA
+			? '#2e7d32'
+			: isOfflineIA
+				? '#d97706'
+				: isAguardandoKeyIA
+					? '#0c6ead'
+					: '#64748b';
+
+		const badgeTexto = analisandoIA
+			? 'ANALISANDO...'
+			: isSucessoIA
+				? (diagnosticoIA?.confianca !== undefined ? `CONFIANÇA ${diagnosticoIA.confianca}%` : 'IA IDENTIFICOU')
+				: isOfflineIA
+					? 'MODO OFFLINE'
+					: isSemFotosIA
+						? 'SEM FOTOS'
+						: isAguardandoKeyIA
+							? 'AGUARDANDO CHAVE IA'
+							: 'SELEÇÃO MANUAL';
+
+		const temSugestaoDiferente =
+			isSucessoIA &&
+			!!diagnosticoIA?.motivo_sugerido &&
+			diagnosticoIA.motivo_sugerido !== formPneu.motivo_recusa;
+
+		return (
+			<View>
+				<View style={styles.stepIndicatorRow}>
+					<View style={[styles.stepPill, styles.stepPillDone]}>
+						<Feather name="check" size={13} color="#2e7d32" />
+						<Text style={[styles.stepPillText, { color: '#2e7d32' }]}>1. Dados do Pneu</Text>
+					</View>
+					<Feather name="chevron-right" size={16} color="#94a3b8" />
+					<View style={[styles.stepPill, styles.stepPillActive]}>
+						<MaterialCommunityIcons name="robot-outline" size={14} color="#fff" />
+						<Text style={[styles.stepPillText, { color: '#fff' }]}>2. Diagnóstico e Confirmação</Text>
+					</View>
+				</View>
+
+				<View style={styles.iaCard}>
+					<View style={styles.iaCardHeader}>
+						<View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+							<MaterialCommunityIcons name="auto-fix" size={20} color="#0c6ead" />
+							<Text style={styles.iaCardTitle}>Diagnóstico da IA</Text>
+						</View>
+						<View style={[styles.iaBadge, { backgroundColor: badgeCor }]}>
+							<Text style={styles.iaBadgeText}>{badgeTexto}</Text>
+						</View>
+					</View>
+
+					{analisandoIA ? (
+						<View style={{ alignItems: 'center', paddingVertical: 20 }}>
+							<ActivityIndicator size="large" color="#0c6ead" />
+							<Text style={{ color: '#0c6ead', fontWeight: 'bold', marginTop: 10, fontSize: 14 }}>
+								Analisando imagens na tabela de danos...
+							</Text>
+							<Text style={{ color: '#64748b', fontSize: 12, marginTop: 4, textAlign: 'center' }}>
+								Se estiver sem internet, a tela liberará a seleção manual automaticamente.
+							</Text>
+						</View>
+					) : (
+						<View>
+							{isSucessoIA && !!diagnosticoIA?.motivo_sugerido && (
+								<View style={styles.iaSugestaoBox}>
+									<Text style={styles.iaSugestaoLabel}>Dano identificado pela IA:</Text>
+									<Text style={styles.iaSugestaoValor}>{diagnosticoIA.motivo_sugerido}</Text>
+									{(diagnosticoIA.regiao_sugerida || diagnosticoIA.categoria_sugerida) ? (
+										<Text style={styles.iaSugestaoMeta}>
+											{[diagnosticoIA.regiao_sugerida, diagnosticoIA.categoria_sugerida].filter(Boolean).join(' • ')}
+										</Text>
+									) : null}
+								</View>
+							)}
+
+							<Text style={styles.iaResumoTexto}>
+								{diagnosticoIA?.resumo_tecnico || 'Diagnóstico pronto para conferência.'}
+							</Text>
+
+							{!!diagnosticoIA?.mensagem_status && (
+								<Text style={styles.iaStatusAviso}>{diagnosticoIA.mensagem_status}</Text>
+							)}
+
+							{fotosPneu.length > 0 && (
+								<TouchableOpacity style={styles.btnReanalisarIA} onPress={executarAnaliseIA}>
+									<Feather name="refresh-cw" size={14} color="#0c6ead" />
+									<Text style={styles.btnReanalisarIAText}>Reanalisar com IA</Text>
+								</TouchableOpacity>
+							)}
+						</View>
+					)}
+				</View>
+
+				<Text style={styles.groupTitle}>Confirmação do Dano / Motivo</Text>
+				<View style={{ width: '100%', marginBottom: 15 }}>
+					<Text style={styles.label}>* Dano (Motivo da Recusa)</Text>
+					<TouchableOpacity
+						style={[styles.fakeInput, { borderColor: formPneu.motivo_recusa ? '#28a745' : '#0c6ead', borderWidth: 1.5, backgroundColor: '#fff' }]}
+						onPress={() => abrirBuscaDinamica('motivo_laudo')}
+					>
+						<Text style={{ color: formPneu.motivo_recusa ? '#000' : '#999', flex: 1, fontWeight: formPneu.motivo_recusa ? 'bold' : 'normal', marginRight: 8 }}>
+							{formPneu.motivo_recusa || 'Selecionar ou confirmar motivo...'}
+						</Text>
+						{formPneu.motivo_recusa ? (
+							<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, motivo_recusa: '' })}>
+								<Feather name="x-circle" size={18} color="#E53935" />
+							</TouchableOpacity>
+						) : (
+							<Feather name="search" size={16} color="#0c6ead" />
+						)}
+					</TouchableOpacity>
+
+					{temSugestaoDiferente && (
+						<TouchableOpacity
+							style={styles.btnAplicarSugestao}
+							activeOpacity={0.8}
+							onPress={() => setFormPneu({ ...formPneu, motivo_recusa: diagnosticoIA!.motivo_sugerido })}
+						>
+							<MaterialCommunityIcons name="auto-fix" size={18} color="#fff" />
+							<View style={{ flex: 1 }}>
+								<Text style={styles.btnAplicarSugestaoLabel}>Usar sugestão da IA</Text>
+								<Text style={styles.btnAplicarSugestaoText} numberOfLines={2}>
+									{diagnosticoIA!.motivo_sugerido}
+								</Text>
+							</View>
+							<Feather name="chevron-right" size={18} color="#fff" />
+						</TouchableOpacity>
+					)}
+				</View>
+
+				<Text style={styles.groupTitle}>Resumo dos Dados Informados</Text>
+				<View style={styles.resumoPneuCard}>
+					<View style={styles.resumoRow}>
+						<Text style={styles.resumoLabel}>Referência:</Text>
+						<Text style={styles.resumoValor}>{formPneu.referencia_nome || formPneu.referencia || '--'}</Text>
+					</View>
+					<View style={styles.resumoRow}>
+						<Text style={styles.resumoLabel}>Marca / Modelo:</Text>
+						<Text style={styles.resumoValor}>{formPneu.marca || '--'} / {formPneu.modelo || '--'}</Text>
+					</View>
+					<View style={styles.resumoRow}>
+						<Text style={styles.resumoLabel}>Condição:</Text>
+						<Text style={styles.resumoValor}>
+							{formPneu.tipo === 'Reformado'
+								? `Reformado${formPneu.grau ? ` (${formPneu.grau}ª)` : ''}`
+								: (formPneu.tipo || 'Novo')}
+						</Text>
+					</View>
+					{formPneu.tipo === 'Reformado' && (
+						<>
+							<View style={styles.resumoRow}>
+								<Text style={styles.resumoLabel}>Banda:</Text>
+								<Text style={styles.resumoValor}>{formPneu.banda_nome || '--'}</Text>
+							</View>
+							{!!formPneu.reformador_nome && (
+								<View style={styles.resumoRow}>
+									<Text style={styles.resumoLabel}>Reformador:</Text>
+									<Text style={styles.resumoValor}>{formPneu.reformador_nome}</Text>
+								</View>
+							)}
+						</>
+					)}
+					{!!formPneu.placa && (
+						<View style={styles.resumoRow}>
+							<Text style={styles.resumoLabel}>Veículo:</Text>
+							<Text style={styles.resumoValor}>{formPneu.placa}</Text>
+						</View>
+					)}
+					<View style={styles.resumoRow}>
+						<Text style={styles.resumoLabel}>DOT / Série:</Text>
+						<Text style={styles.resumoValor}>{formPneu.dot || 'S/A'}  |  {formPneu.serie || 'S/A'}</Text>
+					</View>
+					{!!formPneu.ferro && (
+						<View style={styles.resumoRow}>
+							<Text style={styles.resumoLabel}>Ferro:</Text>
+							<Text style={styles.resumoValor}>{formPneu.ferro}</Text>
+						</View>
+					)}
+					<View style={styles.resumoRow}>
+						<Text style={styles.resumoLabel}>Sulco (Orig. / Atual):</Text>
+						<Text style={styles.resumoValor}>{formPneu.mm_original || '--'} mm  /  {formPneu.milimetros || '--'} mm</Text>
+					</View>
+					{!!formPneu.valor && (
+						<View style={styles.resumoRow}>
+							<Text style={styles.resumoLabel}>Valor:</Text>
+							<Text style={styles.resumoValor}>R$ {formPneu.valor}</Text>
+						</View>
+					)}
+					{!!formPneu.observacao && (
+						<View style={[styles.resumoRow, { borderBottomWidth: fotosPneu.length > 0 ? 1 : 0 }]}>
+							<Text style={styles.resumoLabel}>Observações:</Text>
+							<Text style={styles.resumoValor}>{formPneu.observacao}</Text>
+						</View>
+					)}
+					{fotosPneu.length > 0 && (
+						<View style={styles.resumoFotosContainer}>
+							<Text style={[styles.resumoLabel, { marginBottom: 8 }]}>
+								Fotos Anexadas ({fotosPneu.length}):
+							</Text>
+							<ScrollView horizontal showsHorizontalScrollIndicator={false}>
+								{fotosPneu.map((uri, index) => (
+									<TouchableOpacity
+										key={`resumo_foto_${index}`}
+										onPress={() => setFotoAmpliada(uri)}
+										style={{ marginRight: 10 }}
+									>
+										<Image source={{ uri }} style={styles.iaFotoThumb} />
+									</TouchableOpacity>
+								))}
+							</ScrollView>
+						</View>
+					)}
+				</View>
+
+				<View style={{ flexDirection: 'row', marginTop: 20, gap: 10 }}>
+					<TouchableOpacity
+						style={[styles.btnDefault, { flex: 1, height: 50, flexDirection: 'row' }]}
+						onPress={() => {
+							setEtapaPneu('formulario');
+							setTimeout(() => { pneuScrollRef.current?.scrollTo({ y: 0, animated: false }); }, 50);
+						}}
+						disabled={isSaving}
+					>
+						<Feather name="arrow-left" size={16} color="#333" style={{ marginRight: 6 }} />
+						<Text style={{ fontSize: 15, fontWeight: 'bold', color: '#333' }}>Corrigir</Text>
+					</TouchableOpacity>
+
+					<TouchableOpacity
+						style={[styles.btnSalvar, (isSaving || analisandoIA) && { opacity: 0.7 }, { flex: 1.5, marginTop: 0, height: 50 }]}
+						onPress={confirmarESalvarPneu}
+						disabled={isSaving || analisandoIA}
+					>
+						{isSaving ? (
+							<ActivityIndicator color="#fff" />
+						) : (
+							<>
+								<Feather name="check-circle" size={18} color="#fff" style={{ marginRight: 8 }} />
+								<Text style={styles.btnSalvarText}>Confirmar e Gravar</Text>
+							</>
+						)}
+					</TouchableOpacity>
+				</View>
+			</View>
+		);
+	};
+
 	const ehDataDeHoje = (dataAnaliseStr: string) => {
 		if (!dataAnaliseStr) return false;
 		const hojeIso = getIsoHoje();
@@ -1629,7 +1956,7 @@ export default function ChecklistAvulsoScreen() {
 					</View>
 
 					<View style={styles.actionRowAtivo}>
-						<TouchableOpacity style={styles.btnVoltarBranco} onPress={() => { setChecklistAtivo(null); carregarChecklists(); }}>
+						<TouchableOpacity style={styles.btnVoltarBranco} onPress={() => { checklistAtivoIdRef.current = null; setChecklistAtivo(null); carregarChecklists(); }}>
 							<View style={{ flexDirection: 'row', alignItems: 'center' }}>
 								<Feather name="arrow-left" size={18} color="#333" />
 								<Text style={styles.btnVoltarBrancoText}>Voltar</Text>
@@ -1791,241 +2118,255 @@ export default function ChecklistAvulsoScreen() {
 				{modalBuscaVisible && renderBuscaDinamica()}
 			</Modal>
 
-			<Modal visible={modalPneuVisible} animationType="slide" onRequestClose={() => setModalPneuVisible(false)}>
+			<Modal
+				visible={modalPneuVisible}
+				animationType="slide"
+				onRequestClose={() => {
+					if (etapaPneu === 'confirmacao_ia') {
+						setEtapaPneu('formulario');
+					} else {
+						setModalPneuVisible(false);
+					}
+				}}
+			>
 				<View style={{ flex: 1, backgroundColor: '#fff' }}>
 					<KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
 						<View style={styles.modalHeaderFullScreen}>
-							<TouchableOpacity onPress={() => setModalPneuVisible(false)} style={{ padding: 5 }}><Feather name="arrow-left" size={24} color="#fff" /></TouchableOpacity>
+							<TouchableOpacity
+								onPress={() => {
+									if (etapaPneu === 'confirmacao_ia') {
+										setEtapaPneu('formulario');
+									} else {
+										setModalPneuVisible(false);
+									}
+								}}
+								style={{ padding: 5 }}
+							>
+								<Feather name="arrow-left" size={24} color="#fff" />
+							</TouchableOpacity>
 							<Image source={LogoSolutires} style={{ width: 120, height: 35, resizeMode: 'contain' }} />
 							<TouchableOpacity onPress={confirmSignOut} style={{ padding: 5 }}><Feather name="power" size={22} color="#fff" /></TouchableOpacity>
 						</View>
 
-						<ScrollView contentContainerStyle={{ padding: 20 }}>
-							<Text style={styles.groupTitle}>Identificação do Pneu</Text>
-							<View style={styles.row}>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>Referência</Text>
-									<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('referencia_pneu')}>
-										<Text style={{ color: formPneu.referencia_nome ? '#000' : '#999' }} numberOfLines={1}>{formPneu.referencia_nome || 'Selecionar Referência...'}</Text>
-										<Feather name="search" size={16} color="#999" />
-									</TouchableOpacity>
-								</View>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>Tipo</Text>
-									<RNPickerSelect
-										placeholder={{ label: 'Selecione...', value: '', color: '#666' }}
-										value={formPneu.tipo}
-										onValueChange={v => {
-											if (v !== 'Reformado') {
-												setFormPneu({
-													...formPneu,
-													tipo: v, grau: '', banda: '', banda_nome: '', reformador_id: '', reformador_nome: '',
-													mm_original: formPneu.ref_mm_original || formPneu.mm_original,
-													valor: formPneu.ref_valor || formPneu.valor
-												});
-											} else {
-												setFormPneu({ ...formPneu, tipo: v });
-											}
-										}}
-										items={[{ label: 'Novo', value: 'Novo', color: '#000' }, { label: 'Reformado', value: 'Reformado', color: '#000' }]}
-										style={pickerStyles}
-										useNativeAndroidPickerStyle={false}
-										Icon={PickerIcon}
-									/>
-								</View>
-							</View>
-
-							<View style={styles.row}>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>Marca</Text>
-									<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('marca_pneu')}>
-										<Text style={{ color: formPneu.marca ? '#000' : '#000000', fontSize: 13 }} numberOfLines={1}>{formPneu.marca || 'Buscar...'}</Text>
-										<Feather name="search" size={14} color="#000000" />
-									</TouchableOpacity>
-								</View>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>Modelo</Text>
-									<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('modelo_pneu')}>
-										<Text style={{ color: formPneu.modelo ? '#000' : '#000000', fontSize: 13 }} numberOfLines={1}>{formPneu.modelo || 'Buscar...'}</Text>
-										<Feather name="search" size={14} color="#000000" />
-									</TouchableOpacity>
-								</View>
-							</View>
-
-							{formPneu.tipo === 'Reformado' && (
-								<View style={[styles.row, { backgroundColor: '#f9f9f9', padding: 10, borderRadius: 8, marginBottom: 15, flexWrap: 'wrap' }]}>
-									<View style={styles.inputGroupH}>
-										<Text style={styles.label}>Recapagem</Text>
-										<RNPickerSelect placeholder={{ label: '...', value: '', color: '#666' }} value={formPneu.grau} onValueChange={v => setFormPneu({ ...formPneu, grau: v })} items={[{ label: '1', value: '1', color: '#000' }, { label: '2', value: '2', color: '#000' }, { label: '3', value: '3', color: '#000' }, { label: '4', value: '4', color: '#000' }, { label: '5', value: '5', color: '#000' }]} style={{ ...pickerStyles, inputIOS: { ...pickerStyles.inputIOS, backgroundColor: '#fff' }, inputAndroid: { ...pickerStyles.inputAndroid, backgroundColor: '#fff' } }} useNativeAndroidPickerStyle={false} Icon={PickerIcon} />
-									</View>
-									<View style={styles.inputGroupH}>
-										<Text style={styles.label}>* Banda de Rodagem</Text>
-										<TouchableOpacity style={[styles.fakeInput, { backgroundColor: '#fff', borderColor: '#ccc' }]} onPress={() => abrirBuscaDinamica('banda')}>
-											<Text style={{ color: formPneu.banda_nome ? '#000' : '#999', fontSize: 12 }} numberOfLines={1}>{formPneu.banda_nome || 'Buscar...'}</Text>
-										</TouchableOpacity>
-									</View>
-
-									<View style={{ width: '100%', marginTop: 5 }}>
-										<Text style={styles.label}>Reformador</Text>
-										<TouchableOpacity style={[styles.fakeInput, { backgroundColor: '#fff', borderColor: '#ccc', marginBottom: 5 }]} onPress={() => abrirBuscaDinamica('reformador')}>
-											<Text style={{ color: formPneu.reformador_nome ? '#000' : '#999', fontSize: 13 }} numberOfLines={1}>{formPneu.reformador_nome || 'Selecionar Reformador...'}</Text>
-											<Feather name="search" size={14} color="#999" />
-										</TouchableOpacity>
-									</View>
-								</View>
-							)}
-
-							<Text style={styles.groupTitle}>Especificações</Text>
-
-							<View style={{ width: '100%', marginBottom: 15 }}>
-								<Text style={styles.label}>Placa ou Código do Veículo (Opcional)</Text>
-								<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('veiculo')}>
-									<Text style={{ color: formPneu.placa ? '#000' : '#999', fontWeight: formPneu.placa ? 'bold' : 'normal' }}>{formPneu.placa || 'Selecionar Veículo / Placa...'}</Text>
-									<Feather name="search" size={16} color="#999" />
-								</TouchableOpacity>
-							</View>
-
-							<View style={styles.row}>
-								<View style={styles.inputGroupH}>
-									<View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-										<Text style={[styles.label, { marginBottom: 0 }]}>* DOT</Text>
-										<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, dot: formPneu.dot === 'S/A' ? '' : 'S/A' })}>
-											<Text style={{ fontSize: 11, color: formPneu.dot === 'S/A' ? '#E53935' : '#0c6ead', fontWeight: 'bold' }}>
-												{formPneu.dot === 'S/A' ? 'LIMPAR' : 'SEM ACESSO'}
-											</Text>
-										</TouchableOpacity>
-									</View>
-									<TextInput
-										style={[styles.inputModal, formPneu.dot === 'S/A' ? { backgroundColor: '#ffebee', color: '#E53935', fontWeight: 'bold' } : {}]}
-										value={formPneu.dot}
-										onChangeText={t => setFormPneu({ ...formPneu, dot: t === 'S/A' ? 'S/A' : t.replace(/\D/g, '') })}
-										keyboardType={formPneu.dot === 'S/A' ? 'default' : 'numeric'}
-										maxLength={formPneu.dot === 'S/A' ? 3 : 4}
-										placeholder="Ex: 2324"
-										editable={formPneu.dot !== 'S/A'}
-									/>
-								</View>
-								<View style={styles.inputGroupH}>
-									<View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-										<Text style={[styles.label, { marginBottom: 0 }]}>* Série</Text>
-										<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, serie: formPneu.serie === 'S/A' ? '' : 'S/A' })}>
-											<Text style={{ fontSize: 11, color: formPneu.serie === 'S/A' ? '#E53935' : '#0c6ead', fontWeight: 'bold' }}>
-												{formPneu.serie === 'S/A' ? 'LIMPAR' : 'SEM ACESSO'}
-											</Text>
-										</TouchableOpacity>
-									</View>
-									<TextInput
-										style={[styles.inputModal, formPneu.serie === 'S/A' ? { backgroundColor: '#ffebee', color: '#E53935', fontWeight: 'bold' } : {}]}
-										value={formPneu.serie}
-										onChangeText={t => setFormPneu({ ...formPneu, serie: t })}
-										editable={formPneu.serie !== 'S/A'}
-									/>
-								</View>
-							</View>
-
-							<View style={{ width: '100%', marginBottom: 15 }}>
-								<Text style={styles.label}>Ferro</Text>
-								<TextInput style={styles.inputModal} value={formPneu.ferro} onChangeText={t => setFormPneu({ ...formPneu, ferro: t })} />
-							</View>
-
-							<Text style={styles.groupTitle}>Aferições</Text>
-
-							<View style={{ width: '100%', marginBottom: 15 }}>
-								<Text style={styles.label}>Valor (R$)</Text>
-								<TextInput style={styles.inputModal} keyboardType="numeric" value={formPneu.valor} onChangeText={t => setFormPneu({ ...formPneu, valor: formatarMoeda(t) })} placeholder="0,00" />
-							</View>
-
-							<View style={styles.row}>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>* Sulco Orig. (mm)</Text>
-									<TextInput
-										style={[
-											styles.inputModal,
-											(parseFloat(String(formPneu.ref_mm_original).replace(',', '.')) > 0) ? { backgroundColor: '#eee', color: '#666' } : {}
-										]}
-										keyboardType="numeric"
-										value={formPneu.mm_original}
-										onChangeText={t => setFormPneu({ ...formPneu, mm_original: t.replace(',', '.') })}
-										placeholder="Ex: 18"
-										editable={!(parseFloat(String(formPneu.ref_mm_original).replace(',', '.')) > 0)}
-									/>
-								</View>
-								<View style={styles.inputGroupH}>
-									<Text style={styles.label}>* Sulco Atual (mm)</Text>
-									<TextInput style={styles.inputModal} keyboardType="numeric" value={formPneu.milimetros} onChangeText={t => setFormPneu({ ...formPneu, milimetros: t.replace(',', '.') })} />
-								</View>
-							</View>
-
-							<Text style={styles.groupTitle}>Dano / Recusa</Text>
-							<View style={{ width: '100%', marginBottom: 15 }}>
-								<Text style={styles.label}>* Dano (Motivo da Recusa)</Text>
-								<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('motivo_laudo')}>
-									<Text style={{ color: formPneu.motivo_recusa ? '#000' : '#999' }}>{formPneu.motivo_recusa || 'Selecionar Motivo...'}</Text>
-									{formPneu.motivo_recusa ? (
-										<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, motivo_recusa: '' })}>
-											<Feather name="x-circle" size={18} color="#E53935" />
-										</TouchableOpacity>
-									) : (
-										<Feather name="search" size={16} color="#999" />
-									)}
-								</TouchableOpacity>
-							</View>
-
-							<Text style={styles.label}>Observações (Opcional)</Text>
-							<TextInput style={[styles.inputModal, { height: 80, textAlignVertical: 'top' }]} multiline={true} value={formPneu.observacao} onChangeText={t => setFormPneu({ ...formPneu, observacao: t })} placeholder="Alguma nota sobre este pneu..." />
-
-							<View style={{ flexDirection: 'row', gap: 10 }}>
-								<TouchableOpacity style={[styles.btnFoto, { flex: 1 }]} onPress={tirarFotoPneu}>
-									<View style={{ flexDirection: 'row', alignItems: 'center' }}>
-										<Feather name="camera" size={20} color="#666" />
-										<Text style={styles.btnFotoText}>Câmera</Text>
-									</View>
-								</TouchableOpacity>
-								<TouchableOpacity style={[styles.btnFoto, { flex: 1 }]} onPress={escolherFotoGaleria}>
-									<View style={{ flexDirection: 'row', alignItems: 'center' }}>
-										<Feather name="image" size={20} color="#666" />
-										<Text style={styles.btnFotoText}>Galeria</Text>
-									</View>
-								</TouchableOpacity>
-							</View>
-
-							{fotosPneu.length > 0 && (
-								<ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 15 }}>
-									{fotosPneu.map((uri, index) => (
-										<View key={`foto_${index}`} style={styles.fotoContainer}>
-											<TouchableOpacity onPress={() => setFotoAmpliada(uri)}><Image source={{ uri }} style={styles.fotoPreview} /></TouchableOpacity>
-											<TouchableOpacity style={styles.btnRemoveFoto} onPress={() => removerFoto(index)}><Feather name="x" size={14} color="#fff" /></TouchableOpacity>
+						<ScrollView ref={pneuScrollRef} contentContainerStyle={{ padding: 20 }} keyboardShouldPersistTaps="handled">
+							{etapaPneu === 'confirmacao_ia' ? (
+								renderEtapaConfirmacaoIA()
+							) : (
+								<>
+									<Text style={styles.groupTitle}>Identificação do Pneu</Text>
+									<View style={styles.row}>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>Referência</Text>
+											<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('referencia_pneu')}>
+												<Text style={{ color: formPneu.referencia_nome ? '#000' : '#999' }} numberOfLines={1}>{formPneu.referencia_nome || 'Selecionar Referência...'}</Text>
+												<Feather name="search" size={16} color="#999" />
+											</TouchableOpacity>
 										</View>
-									))}
-								</ScrollView>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>Tipo</Text>
+											<RNPickerSelect
+												placeholder={{ label: 'Selecione...', value: '', color: '#666' }}
+												value={formPneu.tipo}
+												onValueChange={v => {
+													if (v !== 'Reformado') {
+														setFormPneu({
+															...formPneu,
+															tipo: v, grau: '', banda: '', banda_nome: '', reformador_id: '', reformador_nome: '',
+															mm_original: formPneu.ref_mm_original || formPneu.mm_original,
+															valor: formPneu.ref_valor || formPneu.valor
+														});
+													} else {
+														setFormPneu({ ...formPneu, tipo: v });
+													}
+												}}
+												items={[{ label: 'Novo', value: 'Novo', color: '#000' }, { label: 'Reformado', value: 'Reformado', color: '#000' }]}
+												style={pickerStyles}
+												useNativeAndroidPickerStyle={false}
+												Icon={PickerIcon}
+											/>
+										</View>
+									</View>
+
+									<View style={styles.row}>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>Marca</Text>
+											<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('marca_pneu')}>
+												<Text style={{ color: formPneu.marca ? '#000' : '#000000', fontSize: 13 }} numberOfLines={1}>{formPneu.marca || 'Buscar...'}</Text>
+												<Feather name="search" size={14} color="#000000" />
+											</TouchableOpacity>
+										</View>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>Modelo</Text>
+											<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('modelo_pneu')}>
+												<Text style={{ color: formPneu.modelo ? '#000' : '#000000', fontSize: 13 }} numberOfLines={1}>{formPneu.modelo || 'Buscar...'}</Text>
+												<Feather name="search" size={14} color="#000000" />
+											</TouchableOpacity>
+										</View>
+									</View>
+
+									{formPneu.tipo === 'Reformado' && (
+										<View style={[styles.row, { backgroundColor: '#f9f9f9', padding: 10, borderRadius: 8, marginBottom: 15, flexWrap: 'wrap' }]}>
+											<View style={styles.inputGroupH}>
+												<Text style={styles.label}>Recapagem</Text>
+												<RNPickerSelect placeholder={{ label: '...', value: '', color: '#666' }} value={formPneu.grau} onValueChange={v => setFormPneu({ ...formPneu, grau: v })} items={[{ label: '1', value: '1', color: '#000' }, { label: '2', value: '2', color: '#000' }, { label: '3', value: '3', color: '#000' }, { label: '4', value: '4', color: '#000' }, { label: '5', value: '5', color: '#000' }]} style={{ ...pickerStyles, inputIOS: { ...pickerStyles.inputIOS, backgroundColor: '#fff' }, inputAndroid: { ...pickerStyles.inputAndroid, backgroundColor: '#fff' } }} useNativeAndroidPickerStyle={false} Icon={PickerIcon} />
+											</View>
+											<View style={styles.inputGroupH}>
+												<Text style={styles.label}>* Banda de Rodagem</Text>
+												<TouchableOpacity style={[styles.fakeInput, { backgroundColor: '#fff', borderColor: '#ccc' }]} onPress={() => abrirBuscaDinamica('banda')}>
+													<Text style={{ color: formPneu.banda_nome ? '#000' : '#999', fontSize: 12 }} numberOfLines={1}>{formPneu.banda_nome || 'Buscar...'}</Text>
+												</TouchableOpacity>
+											</View>
+
+											<View style={{ width: '100%', marginTop: 5 }}>
+												<Text style={styles.label}>Reformador</Text>
+												<TouchableOpacity style={[styles.fakeInput, { backgroundColor: '#fff', borderColor: '#ccc', marginBottom: 5 }]} onPress={() => abrirBuscaDinamica('reformador')}>
+													<Text style={{ color: formPneu.reformador_nome ? '#000' : '#999', fontSize: 13 }} numberOfLines={1}>{formPneu.reformador_nome || 'Selecionar Reformador...'}</Text>
+													<Feather name="search" size={14} color="#999" />
+												</TouchableOpacity>
+											</View>
+										</View>
+									)}
+
+									<Text style={styles.groupTitle}>Especificações</Text>
+
+									<View style={{ width: '100%', marginBottom: 15 }}>
+										<Text style={styles.label}>Placa ou Código do Veículo (Opcional)</Text>
+										<TouchableOpacity style={styles.fakeInput} onPress={() => abrirBuscaDinamica('veiculo')}>
+											<Text style={{ color: formPneu.placa ? '#000' : '#999', fontWeight: formPneu.placa ? 'bold' : 'normal' }}>{formPneu.placa || 'Selecionar Veículo / Placa...'}</Text>
+											<Feather name="search" size={16} color="#999" />
+										</TouchableOpacity>
+									</View>
+
+									<View style={styles.row}>
+										<View style={styles.inputGroupH}>
+											<View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+												<Text style={[styles.label, { marginBottom: 0 }]}>* DOT</Text>
+												<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, dot: formPneu.dot === 'S/A' ? '' : 'S/A' })}>
+													<Text style={{ fontSize: 11, color: formPneu.dot === 'S/A' ? '#E53935' : '#0c6ead', fontWeight: 'bold' }}>
+														{formPneu.dot === 'S/A' ? 'LIMPAR' : 'SEM ACESSO'}
+													</Text>
+												</TouchableOpacity>
+											</View>
+											<TextInput
+												style={[styles.inputModal, formPneu.dot === 'S/A' ? { backgroundColor: '#ffebee', color: '#E53935', fontWeight: 'bold' } : {}]}
+												value={formPneu.dot}
+												onChangeText={t => setFormPneu({ ...formPneu, dot: t === 'S/A' ? 'S/A' : t.replace(/\D/g, '') })}
+												keyboardType={formPneu.dot === 'S/A' ? 'default' : 'numeric'}
+												maxLength={formPneu.dot === 'S/A' ? 3 : 4}
+												placeholder="Ex: 2324"
+												editable={formPneu.dot !== 'S/A'}
+											/>
+										</View>
+										<View style={styles.inputGroupH}>
+											<View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+												<Text style={[styles.label, { marginBottom: 0 }]}>* Série</Text>
+												<TouchableOpacity onPress={() => setFormPneu({ ...formPneu, serie: formPneu.serie === 'S/A' ? '' : 'S/A' })}>
+													<Text style={{ fontSize: 11, color: formPneu.serie === 'S/A' ? '#E53935' : '#0c6ead', fontWeight: 'bold' }}>
+														{formPneu.serie === 'S/A' ? 'LIMPAR' : 'SEM ACESSO'}
+													</Text>
+												</TouchableOpacity>
+											</View>
+											<TextInput
+												style={[styles.inputModal, formPneu.serie === 'S/A' ? { backgroundColor: '#ffebee', color: '#E53935', fontWeight: 'bold' } : {}]}
+												value={formPneu.serie}
+												onChangeText={t => setFormPneu({ ...formPneu, serie: t })}
+												editable={formPneu.serie !== 'S/A'}
+											/>
+										</View>
+									</View>
+
+									<View style={{ width: '100%', marginBottom: 15 }}>
+										<Text style={styles.label}>Ferro</Text>
+										<TextInput style={styles.inputModal} value={formPneu.ferro} onChangeText={t => setFormPneu({ ...formPneu, ferro: t })} />
+									</View>
+
+									<Text style={styles.groupTitle}>Aferições</Text>
+
+									<View style={{ width: '100%', marginBottom: 15 }}>
+										<Text style={styles.label}>Valor (R$)</Text>
+										<TextInput style={styles.inputModal} keyboardType="numeric" value={formPneu.valor} onChangeText={t => setFormPneu({ ...formPneu, valor: formatarMoeda(t) })} placeholder="0,00" />
+									</View>
+
+									<View style={styles.row}>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>* Sulco Orig. (mm)</Text>
+											<TextInput
+												style={[
+													styles.inputModal,
+													(parseFloat(String(formPneu.ref_mm_original).replace(',', '.')) > 0) ? { backgroundColor: '#eee', color: '#666' } : {}
+												]}
+												keyboardType="numeric"
+												value={formPneu.mm_original}
+												onChangeText={t => setFormPneu({ ...formPneu, mm_original: t.replace(',', '.') })}
+												placeholder="Ex: 18"
+												editable={!(parseFloat(String(formPneu.ref_mm_original).replace(',', '.')) > 0)}
+											/>
+										</View>
+										<View style={styles.inputGroupH}>
+											<Text style={styles.label}>* Sulco Atual (mm)</Text>
+											<TextInput style={styles.inputModal} keyboardType="numeric" value={formPneu.milimetros} onChangeText={t => setFormPneu({ ...formPneu, milimetros: t.replace(',', '.') })} />
+										</View>
+									</View>
+
+									<Text style={styles.label}>Observações (Opcional)</Text>
+									<TextInput style={[styles.inputModal, { height: 80, textAlignVertical: 'top' }]} multiline={true} value={formPneu.observacao} onChangeText={t => setFormPneu({ ...formPneu, observacao: t })} placeholder="Alguma nota sobre este pneu..." />
+
+									<Text style={styles.groupTitle}>Fotos do Dano (Para Diagnóstico da IA)</Text>
+									<View style={{ flexDirection: 'row', gap: 10 }}>
+										<TouchableOpacity style={[styles.btnFoto, { flex: 1 }]} onPress={tirarFotoPneu}>
+											<View style={{ flexDirection: 'row', alignItems: 'center' }}>
+												<Feather name="camera" size={20} color="#666" />
+												<Text style={styles.btnFotoText}>Câmera</Text>
+											</View>
+										</TouchableOpacity>
+										<TouchableOpacity style={[styles.btnFoto, { flex: 1 }]} onPress={escolherFotoGaleria}>
+											<View style={{ flexDirection: 'row', alignItems: 'center' }}>
+												<Feather name="image" size={20} color="#666" />
+												<Text style={styles.btnFotoText}>Galeria</Text>
+											</View>
+										</TouchableOpacity>
+									</View>
+
+									{fotosPneu.length > 0 && (
+										<ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 15 }}>
+											{fotosPneu.map((uri, index) => (
+												<View key={`foto_${index}`} style={styles.fotoContainer}>
+													<TouchableOpacity onPress={() => setFotoAmpliada(uri)}><Image source={{ uri }} style={styles.fotoPreview} /></TouchableOpacity>
+													<TouchableOpacity style={styles.btnRemoveFoto} onPress={() => removerFoto(index)}><Feather name="x" size={14} color="#fff" /></TouchableOpacity>
+												</View>
+											))}
+										</ScrollView>
+									)}
+
+									<View style={{ flexDirection: 'row', marginTop: 20, gap: 10 }}>
+										<TouchableOpacity style={[styles.btnDefault, { flex: 1, height: 50 }]} onPress={() => setModalPneuVisible(false)}>
+											<Text style={{ fontSize: 15, fontWeight: 'bold', color: '#333' }}>Voltar</Text>
+										</TouchableOpacity>
+
+										{formPneu.id ? (
+											<TouchableOpacity
+												style={[styles.btnImprimir, { flex: 1.2, height: 50, paddingHorizontal: 2 }]}
+												onPress={async () => {
+													try {
+														const url = await gerarLinkRelatorio('imprimir_pneu.php', { id: formPneu.id, _ts: Date.now() });
+														abrirModalPreview(url, `Laudo_Pneu_${formPneu.id}`, 'Laudo Técnico de Pneu', `Pneu Referência #${formPneu.id}`);
+													} catch (e: any) {
+														if (isMounted.current) Alert.alert('Erro', e?.message || 'Não foi possível gerar o link temporário do relatório.');
+													}
+												}}
+											>
+												<Feather name="download" size={16} color="#fff" />
+												<Text style={[styles.btnImprimirText, { fontSize: 13, marginLeft: 5 }]} numberOfLines={1} adjustsFontSizeToFit>Exportar</Text>
+											</TouchableOpacity>
+										) : null}
+
+										<TouchableOpacity style={[styles.btnSalvar, { flex: 1.2, marginTop: 0, height: 50 }]} onPress={avancarParaConfirmacaoIA}>
+											<Text style={styles.btnSalvarText}>Gravar</Text>
+											<Feather name="arrow-right" size={16} color="#fff" style={{ marginLeft: 6 }} />
+										</TouchableOpacity>
+									</View>
+								</>
 							)}
-
-							<View style={{ flexDirection: 'row', marginTop: 20, gap: 10 }}>
-								<TouchableOpacity style={[styles.btnDefault, { flex: 1, height: 50 }]} onPress={() => setModalPneuVisible(false)}>
-									<Text style={{ fontSize: 15, fontWeight: 'bold', color: '#333' }}>Voltar</Text>
-								</TouchableOpacity>
-
-								{formPneu.id ? (
-									<TouchableOpacity
-										style={[styles.btnImprimir, { flex: 1.2, height: 50, paddingHorizontal: 2 }]}
-										onPress={async () => {
-											try {
-												const url = await gerarLinkRelatorio('imprimir_pneu.php', { id: formPneu.id, _ts: Date.now() });
-												abrirModalPreview(url, `Laudo_Pneu_${formPneu.id}`, 'Laudo Técnico de Pneu', `Pneu Referência #${formPneu.id}`);
-											} catch (e: any) {
-												if (isMounted.current) Alert.alert('Erro', e?.message || 'Não foi possível gerar o link temporário do relatório.');
-											}
-										}}
-									>
-										<Feather name="download" size={16} color="#fff" />
-										<Text style={[styles.btnImprimirText, { fontSize: 13, marginLeft: 5 }]} numberOfLines={1} adjustsFontSizeToFit>Exportar</Text>
-									</TouchableOpacity>
-								) : null}
-
-								<TouchableOpacity style={[styles.btnSalvar, isSaving && { opacity: 0.7 }, { flex: 1.2, marginTop: 0, height: 50 }]} onPress={salvarPneu} disabled={isSaving}>
-									{isSaving ? <ActivityIndicator color="#fff" /> : <Text style={styles.btnSalvarText}>Gravar</Text>}
-								</TouchableOpacity>
-							</View>
 							<View style={{ height: Platform.OS === 'android' ? 60 : 40 }} />
 						</ScrollView>
 
@@ -2453,4 +2794,97 @@ const styles = StyleSheet.create({
 	stackedPneuBanda: { color: '#f39c12', fontSize: 12, marginTop: 3, fontWeight: 'bold' },
 	stackedPneuStatus: { color: '#b0bec5', fontSize: 12, marginTop: 3 },
 	stackedPneuIcon: { opacity: 0.6, marginLeft: 10 },
+
+	// Estilos da Etapa 2 (Diagnóstico IA + Revisão)
+	stepIndicatorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 16 },
+	stepPill: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 20 },
+	stepPillDone: { backgroundColor: '#e8f5e9', borderWidth: 1, borderColor: '#a5d6a7' },
+	stepPillActive: { backgroundColor: '#0c6ead' },
+	stepPillText: { fontSize: 12, fontWeight: 'bold' },
+
+	iaCard: {
+		backgroundColor: '#f0f7ff',
+		borderWidth: 1.5,
+		borderColor: '#b3d4fc',
+		borderRadius: 12,
+		padding: 15,
+		marginBottom: 16
+	},
+	iaCardHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 8 },
+	iaCardTitle: { fontSize: 15, fontWeight: 'bold', color: '#0c4a6e', marginLeft: 8 },
+	iaBadge: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
+	iaBadgeText: { color: '#fff', fontSize: 10, fontWeight: 'bold', letterSpacing: 0.4 },
+	iaSugestaoBox: { backgroundColor: '#ffffff', borderLeftWidth: 4, borderLeftColor: '#2e7d32', borderRadius: 8, padding: 10, marginBottom: 10 },
+	iaSugestaoLabel: { fontSize: 11, color: '#64748b', fontWeight: '600', textTransform: 'uppercase' },
+	iaSugestaoValor: { fontSize: 15, fontWeight: 'bold', color: '#1b5e20', marginTop: 2 },
+	iaSugestaoMeta: { fontSize: 11, color: '#475569', marginTop: 3 },
+	iaResumoTexto: { fontSize: 13, color: '#1e293b', lineHeight: 19 },
+	iaStatusAviso: { fontSize: 12, color: '#64748b', marginTop: 6, lineHeight: 17, fontStyle: 'italic' },
+	iaFotoThumb: { width: 72, height: 72, borderRadius: 8, borderWidth: 1, borderColor: '#cbd5e1' },
+	btnReanalisarIA: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		alignSelf: 'flex-start',
+		marginTop: 12,
+		backgroundColor: '#fff',
+		borderWidth: 1,
+		borderColor: '#0c6ead',
+		paddingHorizontal: 12,
+		paddingVertical: 6,
+		borderRadius: 6,
+		gap: 6
+	},
+	btnReanalisarIAText: { fontSize: 12, fontWeight: 'bold', color: '#0c6ead' },
+	btnAplicarSugestao: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 10,
+		backgroundColor: '#0c6ead',
+		paddingVertical: 12,
+		paddingHorizontal: 14,
+		borderRadius: 10,
+		marginTop: -4,
+		elevation: 3,
+		shadowColor: '#000',
+		shadowOffset: { width: 0, height: 2 },
+		shadowOpacity: 0.2,
+		shadowRadius: 3,
+	},
+	btnAplicarSugestaoLabel: {
+		fontSize: 11,
+		fontWeight: 'bold',
+		color: '#dbeafe',
+		textTransform: 'uppercase',
+		letterSpacing: 0.4,
+	},
+	btnAplicarSugestaoText: {
+		fontSize: 13,
+		fontWeight: 'bold',
+		color: '#ffffff',
+		marginTop: 2,
+	},
+	resumoFotosContainer: {
+		paddingVertical: 10,
+	},
+
+	resumoPneuCard: {
+		backgroundColor: '#f8fafc',
+		borderWidth: 1,
+		borderColor: '#e2e8f0',
+		borderRadius: 10,
+		paddingHorizontal: 14,
+		paddingVertical: 6,
+		marginBottom: 8
+	},
+	resumoRow: {
+		flexDirection: 'row',
+		justifyContent: 'space-between',
+		alignItems: 'flex-start',
+		paddingVertical: 8,
+		borderBottomWidth: 1,
+		borderBottomColor: '#e2e8f0',
+		gap: 10
+	},
+	resumoLabel: { fontSize: 13, color: '#64748b', fontWeight: '600' },
+	resumoValor: { fontSize: 13, color: '#0f172a', fontWeight: 'bold', flex: 1, textAlign: 'right' },
 });
