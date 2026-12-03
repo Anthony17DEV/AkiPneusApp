@@ -2,7 +2,7 @@
 	"expo": {
 		"name": "SmartPneus",
 		"slug": "smartpneus",
-		"version": "1.0.1",
+		"version": "1.0.2",
 		"orientation": "portrait",
 		"icon": "./assets/images/miniatura.png",
 		"scheme": "smartpneusapp",
@@ -10,7 +10,7 @@
 		"ios": {
 			"supportsTablet": true,
 			"bundleIdentifier": "com.cactus.smartpneus",
-			"buildNumber": "2",
+			"buildNumber": "3",
 			"config": {
 				"googleMapsApiKey": "AIzaSyB379C1FIzf0fwcbMgm8q4P5QGXmWEaSxs"
 			},
@@ -22,7 +22,7 @@
 			}
 		},
 		"android": {
-			"versionCode": 2,
+			"versionCode": 3,
 			"adaptiveIcon": {
 				"foregroundImage": "./assets/images/miniatura.png",
 				"backgroundColor": "#ffffff"
